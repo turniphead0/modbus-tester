@@ -139,6 +139,10 @@ class Transport:
     def transact(self, slave: int, pdu: bytes, expect_len: Callable[[bytes], Optional[int]]) -> bytes:
         raise NotImplementedError
 
+    def send_raw(self, data: bytes) -> None:
+        """Hatta ham veri bas (Modbus cercevesi olmayan, buyuk paket testi icin)."""
+        raise NotImplementedError
+
 
 def _expected_pdu_len(pdu_head: bytes) -> Optional[int]:
     """Yanıt PDU'sunun toplam uzunlugunu dondurur (ilk 2 byte'a gore)."""
@@ -236,6 +240,11 @@ class SerialRTUTransport(Transport):
         return frame_in[1:-2]
 
 
+    def send_raw(self, data: bytes) -> None:
+        self.ser.write(data)
+        self.ser.flush()
+
+
 class TCPTransport(Transport):
     """Modbus TCP (MBAP) veya RTU-over-TCP."""
 
@@ -288,6 +297,15 @@ class TCPTransport(Transport):
         return body
 
 
+def _tcp_send_raw(self, data: bytes) -> None:
+    if self.sock is None:
+        self.open()
+    self.sock.sendall(data)
+
+
+TCPTransport.send_raw = _tcp_send_raw
+
+
 def make_transport(settings: LineSettings, sim_device=None) -> Transport:
     if settings.transport == "sim":
         from .simulator import SimTransport
@@ -319,6 +337,12 @@ class ModbusClient:
     def reconfigure(self, settings: LineSettings):
         self.settings = settings
         self.transport.reconfigure(settings)
+
+    def send_raw(self, data: bytes) -> None:
+        with self.lock:
+            self.transport.send_raw(data)
+            if self.trace:
+                self.trace(f"TX ham {len(data)} bayt")
 
     def __enter__(self):
         return self.open()

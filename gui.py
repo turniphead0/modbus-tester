@@ -25,6 +25,7 @@ from modbus_tester.rtu import LineSettings, ModbusClient, ModbusError  # noqa: E
 from modbus_tester.simulator import SimDevice  # noqa: E402
 from modbus_tester.tester import TestOptions, run_register_test, summarize, make_groups  # noqa: E402
 from modbus_tester.commscan import ScanOptions, run_comm_scan, expand_params, plan_size  # noqa: E402
+from modbus_tester.bufftest import PacketOptions, run_packet_test, parse_int_list  # noqa: E402
 from modbus_tester.jobs import Job  # noqa: E402
 from modbus_tester.report import write_reports, values_text  # noqa: E402
 from modbus_tester import valuefmt as vf  # noqa: E402
@@ -167,6 +168,7 @@ class App(tk.Tk):
         self.nb.pack(fill="both", expand=True)
         self._build_test_tab()
         self._build_scan_tab()
+        self._build_packet_tab()
         self._build_regs_tab()
         self._build_manual_tab()
         self._build_results_tab()
@@ -368,6 +370,205 @@ class App(tk.Tk):
         self.btn_scan = ttk.Button(b, text="Taramayı başlat", style="Accent.TButton", command=self.start_scan)
         self.btn_scan.pack(side="right")
         self.render_params()
+
+    PACKET_PATTERNS = {"Sabit değer ve büyüklük": "fixed", "Rastgele değer ve büyüklük": "random"}
+    PACKET_SWITCH = {"Modbus ile (baud registerına yazar)": "register",
+                     "Elle (cihaz menüsünden)": "manual"}
+
+    def _build_packet_tab(self):
+        sf = ScrollFrame(self.nb, padding=4)
+        self.nb.add(sf, text="  3c. Data paketi testi  ")
+        t = ttk.Frame(sf.inner, padding=6)
+        t.pack(fill="both", expand=True)
+        ttk.Label(t, wraplength=820, foreground="#444", justify="left", text=(
+            "Modbus büyük data paketi (seri tampon) testi: hatta Modbus olmayan büyük veri paketleri basılır, cihazların "
+            "kilitlenmediği ve ayarlarının değişmediği doğrulanır. Aynı hatta birden fazla cihaz bağlıysa adreslerini virgülle yazın "
+            "(örn. 1,2). Test başında her cihazın R/W ayarları kaydedilir; paket basılırken belirli aralıklarla durulup cihazlar "
+            "sorgulanır; her hızın sonunda ve test bitince ayarlar tekrar okunup karşılaştırılır.")).pack(anchor="w")
+        self.p = {
+            "devices": tk.StringVar(value=""), "bauds": tk.StringVar(value=""),
+            "baud_switch": tk.StringVar(value=list(self.PACKET_SWITCH)[0]),
+            "pattern": tk.StringVar(value=list(self.PACKET_PATTERNS)[0]), "fill_byte": tk.StringVar(value="0x5A"),
+            "size": tk.StringVar(value="4096"), "min_size": tk.StringVar(value="1"), "max_size": tk.StringVar(value="4096"),
+            "minutes_per_baud": tk.StringVar(value="10"), "gap_ms": tk.StringVar(value="20"),
+            "check_interval_s": tk.StringVar(value="30"), "check_register": tk.StringVar(value=""),
+            "compare_settings": tk.BooleanVar(value=True), "restore": tk.BooleanVar(value=True),
+        }
+        p = self.p
+        pr = ttk.Frame(t)
+        pr.pack(fill="x", pady=(6, 0))
+        ttk.Label(pr, text="Hazır ayar (test föyü):").pack(side="left")
+        ttk.Button(pr, text="5.2 — 0x5A × 4096 bayt, tüm hızlarda 10 dk", command=lambda: self.packet_preset("5.2")).pack(side="left", padx=4)
+        ttk.Button(pr, text="5.3 — rastgele değer/büyüklük, 1 saat", command=lambda: self.packet_preset("5.3")).pack(side="left", padx=4)
+        g = ttk.LabelFrame(t, text=" Hat ve cihazlar ", padding=8)
+        g.pack(fill="x", pady=6)
+        fr = ttk.Frame(g)
+        fr.grid(row=0, column=0, columnspan=2, sticky="w", pady=2)
+        ttk.Label(fr, text="Hattaki cihaz adresleri (virgülle)", width=34).pack(side="left")
+        ttk.Entry(fr, textvariable=p["devices"], width=20).pack(side="left")
+        ttk.Label(fr, text="  boş = bağlantı ayarındaki adres", foreground="#666").pack(side="left")
+        fr = ttk.Frame(g)
+        fr.grid(row=1, column=0, columnspan=2, sticky="w", pady=2)
+        ttk.Label(fr, text="Test edilecek hızlar (baud, virgülle)", width=34).pack(side="left")
+        ttk.Entry(fr, textvariable=p["bauds"], width=28).pack(side="left")
+        ttk.Button(fr, text="Tablodaki tüm hızlar", command=self.packet_all_bauds).pack(side="left", padx=4)
+        ttk.Label(fr, text="boş = mevcut hız", foreground="#666").pack(side="left")
+        self._opt_entry(g, "Hız değiştirme", p["baud_switch"], 2, 0, list(self.PACKET_SWITCH))
+        g2 = ttk.LabelFrame(t, text=" Paket ", padding=8)
+        g2.pack(fill="x")
+        self._opt_entry(g2, "Paket içeriği", p["pattern"], 0, 0, list(self.PACKET_PATTERNS))
+        self._opt_entry(g2, "Bayt değeri (sabit; 0x5A = 90)", p["fill_byte"], 1, 0)
+        self._opt_entry(g2, "Paket büyüklüğü (sabit, bayt)", p["size"], 2, 0)
+        self._opt_entry(g2, "Rastgele: en küçük paket (bayt)", p["min_size"], 3, 0)
+        self._opt_entry(g2, "Rastgele: en büyük paket (bayt)", p["max_size"], 4, 0)
+        g3 = ttk.LabelFrame(t, text=" Süre ve kontrol ", padding=8)
+        g3.pack(fill="x", pady=6)
+        self._opt_entry(g3, "Her hızda süre (dakika)", p["minutes_per_baud"], 0, 0)
+        self._opt_entry(g3, "Paketler arası bekleme (ms)", p["gap_ms"], 1, 0)
+        self._opt_entry(g3, "Kilitlenme kontrolü (her N sn)", p["check_interval_s"], 2, 0)
+        ttk.Label(g3, text="0 = sadece her hızın sonunda", foreground="#666").grid(row=2, column=1, sticky="w")
+        self._opt_entry(g3, "Kontrol registerı", p["check_register"], 3, 0)
+        ttk.Label(g3, text="boş = Modbus adres registerı", foreground="#666").grid(row=3, column=1, sticky="w")
+        cf = ttk.Frame(g3)
+        cf.grid(row=5, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Checkbutton(cf, text="Test öncesi/sonrası ayarları (R/W registerlar) karşılaştır",
+                        variable=p["compare_settings"]).pack(anchor="w")
+        ttk.Checkbutton(cf, text="Sonunda başlangıç hızına dön", variable=p["restore"]).pack(anchor="w")
+        self.lbl_packet = ttk.Label(t, text="", foreground="#666", wraplength=820, justify="left")
+        self.lbl_packet.pack(anchor="w", pady=(6, 0))
+        b = ttk.Frame(t)
+        b.pack(fill="x", pady=(8, 0))
+        self.v_title3 = tk.StringVar()
+        ttk.Label(b, text="Rapor başlığı:").pack(side="left")
+        ttk.Entry(b, textvariable=self.v_title3, width=50).pack(side="left", padx=6, fill="x", expand=True)
+        self.btn_packet = ttk.Button(b, text="Testi başlat", style="Accent.TButton", command=self.start_packet)
+        self.btn_packet.pack(side="right")
+        for v in p.values():
+            v.trace_add("write", lambda *a: self.packet_info())
+        self.packet_info()
+
+    def _baud_options(self):
+        for c in default_comm_config(self.regs) if self.regs else []:
+            if c["kind"] == "baud":
+                return [int(v["setting"]) for v in c["values"]], int(c["register"])
+        return [], None
+
+    def packet_all_bauds(self):
+        bauds, _ = self._baud_options()
+        if not bauds:
+            messagebox.showinfo(APP_NAME, "Yüklenen tabloda baud seçenekleri bulunamadı. Hızları elle yazın (örn. 4800,9600,19200).")
+            return
+        self.p["bauds"].set(",".join(map(str, bauds)))
+
+    def packet_preset(self, which):
+        p = self.p
+        if which == "5.2":
+            p["pattern"].set("Sabit değer ve büyüklük")
+            p["fill_byte"].set("0x5A")
+            p["size"].set("4096")
+            p["minutes_per_baud"].set("10")
+            bauds, _ = self._baud_options()
+            p["bauds"].set(",".join(map(str, bauds)) if bauds else "4800,9600,19200")
+        else:
+            p["pattern"].set("Rastgele değer ve büyüklük")
+            p["min_size"].set("1")
+            p["max_size"].set("4096")
+            p["minutes_per_baud"].set("60")
+            p["bauds"].set("")
+
+    def packet_info(self):
+        try:
+            p = self.p
+            n = len(parse_int_list(p["bauds"].get())) or 1
+            mins = float(p["minutes_per_baud"].get().replace(",", ".") or 0) * n
+            dur = f"{int(mins // 60)} sa {int(mins % 60)} dk" if mins >= 60 else f"{mins:g} dk"
+            _, breg = self._baud_options()
+            sw = self.PACKET_SWITCH.get(p["baud_switch"].get(), "register")
+            hint = (f"Hız, cihazların baud registerına ({breg}) yazılarak değiştirilir; cihaz hızı hemen uygulamıyorsa "
+                    "'Elle' seçin ve her hızda cihazın enerjisini kesip verin." if sw == "register" and breg
+                    else "Her hız değişiminde uygulama durup sizden cihazların hızını değiştirmenizi ister.")
+            self.lbl_packet.configure(text=f"Toplam yük süresi: ~{dur} ({n} hız). {hint}")
+        except (ValueError, tk.TclError, AttributeError):
+            pass
+
+    def _ask_user(self, msg) -> bool:
+        """Calisan isten (arka plan) kullaniciya Tamam/Iptal sor ve cevabi bekle."""
+        ev = threading.Event()
+        box = {}
+
+        def ask():
+            self.bell()
+            box["r"] = messagebox.askokcancel(APP_NAME, msg)
+            ev.set()
+        self.after(0, ask)
+        while not ev.wait(0.2):
+            if self.job is not None and self.job.cancel_event.is_set():
+                return False
+        return box.get("r", False)
+
+    def start_packet(self):
+        if self.busy():
+            return
+        if not self.regs:
+            messagebox.showinfo(APP_NAME, "Önce register tablosu yükleyin.")
+            return
+        p = self.p
+        try:
+            ls = self.settings()
+            devices = parse_int_list(p["devices"].get())
+            bauds = parse_int_list(p["bauds"].get())
+            fb = p["fill_byte"].get().strip() or "0x5A"
+            opts = PacketOptions(
+                devices=",".join(map(str, devices)), bauds=",".join(map(str, bauds)),
+                baud_switch=self.PACKET_SWITCH.get(p["baud_switch"].get(), "register"),
+                pattern=self.PACKET_PATTERNS.get(p["pattern"].get(), "fixed"),
+                fill_byte=int(fb, 0) & 0xFF,
+                size=self._int(p["size"], "Paket büyüklüğü", 1, 1000000),
+                min_size=self._int(p["min_size"], "En küçük paket", 1, 1000000),
+                max_size=self._int(p["max_size"], "En büyük paket", 1, 1000000),
+                minutes_per_baud=float(p["minutes_per_baud"].get().replace(",", ".")),
+                gap_ms=self._int(p["gap_ms"], "Paketler arası bekleme", 0, 60000),
+                check_interval_s=self._int(p["check_interval_s"], "Kontrol aralığı", 0, 86400),
+                check_register=int(p["check_register"].get().strip() or 0, 0) if p["check_register"].get().strip() else 0,
+                compare_settings=p["compare_settings"].get(), restore=p["restore"].get(),
+                settle_ms=self._int(self.s["settle_ms"], "Ayar sonrası bekleme", 0, 120000),
+                apply_register=self.s["apply_register"].get().strip(),
+                address_offset=self._int(self.o["address_offset"], "Adres ofseti"))
+        except ValueError as e:
+            messagebox.showwarning(APP_NAME, f"Geçersiz değer: {e}")
+            return
+        if opts.min_size > opts.max_size:
+            messagebox.showwarning(APP_NAME, "En küçük paket, en büyük paketten büyük olamaz.")
+            return
+        if ls.transport in ("tcp",) :
+            if not messagebox.askyesno(APP_NAME, "Modbus TCP'de seri hat tamponu test edilemez; paketler TCP soketine basılır. Devam edilsin mi?"):
+                return
+        n = len(bauds) or 1
+        mins = opts.minutes_per_baud * n
+        dur = f"{int(mins // 60)} sa {int(mins % 60)} dk" if mins >= 60 else f"{mins:g} dk"
+        changes = [b for b in bauds if b != ls.baudrate]
+        msg = (f"Cihazlar: {', '.join(map(str, devices or [ls.slave]))}\nHızlar: {', '.join(map(str, bauds or [ls.baudrate]))}\n"
+               f"Toplam yük süresi: ~{dur}\n\n")
+        if changes:
+            msg += ("Test sırasında cihazların haberleşme hızı değiştirilecek"
+                    + (" ve sonunda başlangıç hızına dönülecek." if opts.restore else ".") + "\n")
+        msg += "Hatta paket basılırken diğer Modbus master'ları (PLC, SCADA, Modbus Poll) kapalı olmalı.\n\nDevam edilsin mi?"
+        if not messagebox.askyesno(APP_NAME, msg):
+            return
+        sim = self.get_sim(ls) if ls.transport == "sim" else None
+        regs = self.regs
+        title = self.v_title3.get().strip() or f"Modbus Büyük Data Paketi Testi Raporu - {self.table_name}"
+        job = Job("packet")
+
+        def work(j):
+            try:
+                run_packet_test(j, regs, ls, opts, sim, prompt=self._ask_user)
+            finally:
+                if j.result is not None:
+                    j.reports = write_reports("packet", j.result.to_dict(), report_dir(), f"data_paketi_{j.id}", None, title)
+                    j.log(f"Rapor kaydedildi: {j.reports['xlsx']}")
+        self._begin(job)
+        job.start(work)
 
     def _build_regs_tab(self):
         t = ttk.Frame(self.nb, padding=6)
@@ -1289,6 +1490,7 @@ class App(tk.Tk):
             b.configure(state="disabled")
         self.btn_test.configure(state="disabled")
         self.btn_scan.configure(state="disabled")
+        self.btn_packet.configure(state="disabled")
         self.btn_stop.configure(state="normal")
         self.lbl_sum.configure(text="")
         self.last_result = None
@@ -1432,6 +1634,8 @@ class App(tk.Tk):
                 if j.kind == "test" and "overall" in sm:
                     s = sm["overall"]
                     self.lbl_sum.configure(text=f"Toplam {sm.get('total', 0)}   OK: {s['OK']}   UYARI: {s['UYARI']}   HATA: {s['HATA']}   ATLANDI: {s['ATLANDI']}")
+                elif j.kind == "packet" and "rows" in sm:
+                    self.lbl_sum.configure(text=f"{sm.get('packets', 0)} paket   OK: {sm['OK']}   UYARI: {sm['UYARI']}   HATA: {sm['HATA']}")
                 elif j.kind == "scan" and "steps" in sm:
                     self.lbl_sum.configure(text=f"{sm['steps']} adım   OK: {sm['OK']}   UYARI: {sm['UYARI']}   HATA: {sm['HATA']}")
             if not j.done:
@@ -1447,6 +1651,7 @@ class App(tk.Tk):
     def on_job_done(self, j: Job):
         self.btn_test.configure(state="normal")
         self.btn_scan.configure(state="normal")
+        self.btn_packet.configure(state="normal")
         self.btn_stop.configure(state="disabled")
         res = j.result
         aborted = getattr(res, "aborted", "") if res is not None else ""
@@ -1500,6 +1705,11 @@ class App(tk.Tk):
         return (st.no, st.purpose + (f" {st.combo}" if st.combo else ""), st.param, st.register, st.raw, st.setting, st.from_settings, st.to_settings,
                 st.write_resp, st.verify, st.old_silent, st.functional, st.status, st.duration, st.note)
 
+    @staticmethod
+    def _packet_row(r):
+        return (r.no, r.phase, r.baud, "Tümü" if r.device == 0 else r.device, r.duration, r.packets, r.bytes, r.checks,
+                r.checks_ok, r.no_response, r.lockups, r.max_silence_s, r.status, r.note)
+
     def render_results(self):
         if not self.last_result:
             return
@@ -1508,7 +1718,25 @@ class App(tk.Tk):
             w.destroy()
         self.res_cache = {}
         flt = self.v_resfilter.get()
-        if kind == "test":
+        if kind == "packet":
+            cols = ("no", "phase", "baud", "dev", "dur", "pk", "bytes", "chk", "chkok", "nores", "lock", "sil", "status", "note")
+            heads = ("#", "Aşama", "Baud", "Cihaz", "Süre (sn)", "Paket", "Bayt", "Kontrol", "Yanıt veren", "İlk sorguda yok",
+                     "Kilitlenme", "En uzun yanıtsız (sn)", "SONUÇ", "Açıklama")
+            widths = (35, 170, 60, 55, 70, 60, 90, 60, 80, 95, 75, 120, 65, 420)
+            tv = self._tree(self.res_frame, cols, heads, widths)
+            for r in list(res.rows):
+                row = self._packet_row(r)
+                self.res_cache[r.no] = row
+                if self._res_show(r.status):
+                    tv.insert("", "end", iid=f"p{r.no}", tags=(STATUS_TAG.get(r.status, ""),), values=row)
+            if res.diffs:
+                tv.insert("", "end", values=("", "Değişen ayarlar"), tags=("sec",))
+                for i, d in enumerate(res.diffs):
+                    if self._res_show(d.status):
+                        tv.insert("", "end", iid=f"d{i}", tags=(STATUS_TAG.get(d.status, ""),),
+                                  values=("", f"Cihaz {d.device} · {d.address}", "", d.device, "", "", "", "", "", "", "", "",
+                                          d.status, f"{d.name}: önce {d.before} → sonra {d.after}. {d.note}"))
+        elif kind == "test":
             cols = ("address", "name", "access", "min", "max", "value", "read", "written", "readback", "write",
                     "block_read", "block_write", "ro_protect", "range_protect", "overall", "notes")
             heads = ("Address", "Designation", "R/W", "Min", "Max", "Okunan", "Okuma", "Yazılan", "Geri okunan", "Yazma",
@@ -1544,7 +1772,15 @@ class App(tk.Tk):
 
     def update_res_summary(self):
         kind, res = self.last_result
-        if kind == "test":
+        if kind == "packet":
+            rows = list(res.rows)
+            c = {k: sum(1 for x in rows if x.status == k) for k in ("OK", "UYARI", "HATA")}
+            first = res.devices[0] if res.devices else 0
+            pk = sum(x.packets for x in rows if x.phase == "Yük testi" and x.device == first)
+            by = sum(x.bytes for x in rows if x.phase == "Yük testi" and x.device == first)
+            self.lbl_ressum.configure(text=f"Data paketi testi — {pk} paket / {by} bayt   OK: {c['OK']}  UYARI: {c['UYARI']}  "
+                                           f"HATA: {c['HATA']}" + (f"   Sonuç: {res.summary['result']}" if res.summary else ""))
+        elif kind == "test":
             s = summarize(res.results)["overall"] if res.results else {}
             done = sum(1 for x in res.results.values() if x.overall != "-")
             self.lbl_ressum.configure(text=f"Register testi — {done}/{len(res.results)} register   OK: {s.get('OK', 0)}  "
@@ -1568,7 +1804,20 @@ class App(tk.Tk):
             return
         tv = self.tv_res
         try:
-            if job.kind == "test":
+            if job.kind == "packet":
+                for r in list(res.rows):
+                    row = self._packet_row(r)
+                    if self.res_cache.get(r.no) == row:
+                        continue
+                    self.res_cache[r.no] = row
+                    iid = f"p{r.no}"
+                    if tv.exists(iid):
+                        tv.item(iid, values=row, tags=(STATUS_TAG.get(r.status, ""),))
+                    elif self._res_show(r.status):
+                        tv.insert("", "end", iid=iid, values=row, tags=(STATUS_TAG.get(r.status, ""),))
+                        if self.v_follow.get():
+                            tv.see(iid)
+            elif job.kind == "test":
                 regs = {r["address"]: r for r in res.registers}
                 for addr, rr in list(res.results.items()):
                     row = self._test_row(regs[addr], rr)
@@ -1627,6 +1876,7 @@ class App(tk.Tk):
              "retries": self.v_retries, "delay": self.v_delay}
         d.update({"o_" + k: v for k, v in self.o.items()})
         d.update({"s_" + k: v for k, v in self.s.items()})
+        d.update({"p_" + k: v for k, v in self.p.items()})
         return d
 
     def save_cfg(self):
@@ -1680,8 +1930,13 @@ def selftest(out_path: str) -> int:
         rep = write_reports("test", run.to_dict(), os.path.join(user_dir(), "selftest"), "selftest", [r.to_dict() for r in regs])
         j2 = Job("scan")
         sr = run_comm_scan(j2, regs, ls, default_comm_config(regs), ScanOptions(settle_ms=0), dev)
-        lines.append(f"registers={len(regs)} test={run.summary['overall']} scan={sr.summary} report={rep['xlsx']}")
-        ok = run.summary["overall"]["HATA"] == 0 and sr.summary["HATA"] == 0 and not sr.aborted
+        j3 = Job("packet")
+        pr = run_packet_test(j3, regs, ls, PacketOptions(bauds="4800,9600", minutes_per_baud=0.02, check_interval_s=0,
+                                                          settle_ms=0), dev)
+        write_reports("packet", pr.to_dict(), os.path.join(user_dir(), "selftest"), "selftest_paket")
+        lines.append(f"registers={len(regs)} test={run.summary['overall']} scan={sr.summary} packet={pr.summary} report={rep['xlsx']}")
+        ok = (run.summary["overall"]["HATA"] == 0 and sr.summary["HATA"] == 0 and not sr.aborted
+              and pr.summary["result"] == "OK")
         try:
             import serial.tools.list_ports  # noqa: F401
             lines.append("serial ok")

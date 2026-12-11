@@ -56,6 +56,9 @@ class SimDevice:
         self.pw = {r.address: r.password_value for r in regs if getattr(r, "password_value", None) is not None}
         self.locked_regs = {r.address for r in regs if getattr(r, "needs_password", False)}
         self.pw_ok: Dict[int, bool] = {}
+        self.raw_bytes = 0
+        self.lock_after_bytes = int(self.faults.get("lock_after_bytes", 0))  # bu kadar ham bayttan sonra kilitlenir
+        self.corrupt_on_garbage: Dict[int, int] = self.faults.get("corrupt_on_garbage", {})  # ham veri gelince bozulan ayar
         self.lock = threading.Lock()
         self.log: List[str] = []
 
@@ -180,8 +183,21 @@ class SimDevice:
         L = self.line
         return (s.baudrate == L.baudrate and s.parity == L.parity and int(s.bytesize) == int(L.bytesize))
 
+    def garbage(self, data: bytes, line: LineSettings):
+        with self.lock:
+            if not self.line_matches(line):
+                return
+            self.raw_bytes += len(data)
+            for a, v in self.corrupt_on_garbage.items():
+                self.mem[int(a)] = int(v)
+
+    def locked_up(self) -> bool:
+        return bool(self.lock_after_bytes) and self.raw_bytes >= self.lock_after_bytes
+
     def process(self, slave: int, pdu: bytes, line: LineSettings) -> Optional[bytes]:
         with self.lock:
+            if self.locked_up():
+                return None
             if not self.line_matches(line):
                 return None  # cerceve bozuk -> cihaz susar
             if slave not in (0, self.line.slave):
@@ -203,6 +219,10 @@ class SimTransport(Transport):
 
     def reconfigure(self, settings):
         self.settings = settings
+
+    def send_raw(self, data: bytes) -> None:
+        time.sleep(0.001)
+        self.device.garbage(data, self.settings)
 
     def transact(self, slave, pdu, expect_len=None):
         time.sleep(0.001)

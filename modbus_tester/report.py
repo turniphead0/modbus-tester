@@ -395,6 +395,147 @@ def scan_report_csv(run: dict, path: str):
             w.writerow([st.get(k, "") for k, _ in SCAN_COLS])
 
 
+# --------------------------------------------------------------------------
+# Buyuk data paketi testi raporu
+# --------------------------------------------------------------------------
+PACKET_COLS = [("no", "#"), ("phase", "Aşama"), ("baud", "Baud"), ("device", "Cihaz Adresi"), ("duration", "Süre (sn)"),
+               ("packets", "Paket"), ("bytes", "Bayt"), ("checks", "Kontrol"), ("checks_ok", "Yanıt Veren Kontrol"),
+               ("no_response", "İlk Sorguda Yanıt Yok"), ("lockups", "Kilitlenme"), ("max_silence_s", "En Uzun Yanıtsız (sn)"),
+               ("status", "SONUÇ"), ("note", "Açıklama")]
+DIFF_COLS = [("device", "Cihaz"), ("address", "Address"), ("name", "Designation"), ("before", "Test Öncesi"),
+             ("after", "Test Sonrası"), ("status", "Durum"), ("note", "Açıklama")]
+
+
+def _packet_option_lines(run: dict) -> List[tuple]:
+    o = run["options"]
+    pat = (f"Sabit: 0x{int(o['fill_byte']):02X} ({int(o['fill_byte'])}), {o['size']} bayt" if o["pattern"] == "fixed"
+           else f"Rastgele değer ve büyüklük ({o['min_size']}–{o['max_size']} bayt)")
+    return [("Cihaz adresleri", ", ".join(map(str, run["devices"]))), ("Hızlar (baud)", ", ".join(map(str, run["bauds"]))),
+            ("Paket", pat), ("Her hızda süre", f"{o['minutes_per_baud']} dk"),
+            ("Paketler arası bekleme", f"{o['gap_ms']} ms"),
+            ("Kilitlenme kontrolü", f"her {o['check_interval_s']} sn" if o["check_interval_s"] else "her hızın sonunda"),
+            ("Kontrol registerı", o.get("kontrol_registeri", "")),
+            ("Hız değiştirme", "Modbus ile (baud registerı " + str(o.get("baud_registeri", "")) + ")"
+             if o["baud_switch"] == "register" else "Elle (kullanıcı cihazdan değiştirir)"),
+            ("Ayar karşılaştırma", "Evet" if o["compare_settings"] else "Hayır"),
+            ("Sonunda başlangıç hızına dön", "Evet" if o["restore"] else "Hayır")]
+
+
+def packet_report_xlsx(run: dict, path: str, title: str = ""):
+    import openpyxl
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+    from openpyxl.utils import get_column_letter
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Data Paketi Testi"
+    thin = Side(style="thin", color="999999")
+    border = Border(left=thin, right=thin, top=thin, bottom=thin)
+    sm = run["summary"]
+    ws.cell(1, 1, title or "Modbus Büyük Data Paketi Testi Raporu").font = Font(bold=True, size=16)
+    ws.cell(2, 1, f"Başlangıç: {run['started']}   Bitiş: {run['finished']}")
+    ws.cell(3, 1, "Hat ayarı: " + "   ".join(f"{k}: {v}" for k, v in _settings_text(run["start_settings"])))
+    res = sm.get("result", "")
+    c = ws.cell(4, 1, f"GENEL SONUÇ: {res}   —   OK: {sm.get(OK, 0)}  UYARI: {sm.get(WARN, 0)}  HATA: {sm.get(FAIL, 0)}   "
+                      f"Toplam {sm.get('packets', 0)} paket / {sm.get('bytes', 0)} bayt"
+                      + (f"   ⚠ {run['aborted']}" if run.get("aborted") else ""))
+    c.font = Font(bold=True, color=FONT_COLORS.get(res, "000000"))
+    r0 = 6
+    for i, (k, v) in enumerate(_packet_option_lines(run)):
+        ws.cell(r0 + i, 1, k).font = Font(bold=True)
+        ws.cell(r0 + i, 3, str(v))
+    hr = r0 + len(_packet_option_lines(run)) + 1
+    for i, (_, l) in enumerate(PACKET_COLS, 1):
+        c = ws.cell(hr, i, l)
+        c.font = Font(bold=True, color="FFFFFF")
+        c.fill = PatternFill("solid", fgColor="1F3864")
+        c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+        c.border = border
+    for ri, row in enumerate(run["rows"], hr + 1):
+        for i, (k, _) in enumerate(PACKET_COLS, 1):
+            v = row.get(k, "")
+            if k == "device" and v == 0:
+                v = "Tümü"
+            c = ws.cell(ri, i, v)
+            c.border = border
+            c.alignment = Alignment(wrap_text=k == "note", vertical="center")
+            if k == "status" and v in COLORS:
+                c.fill = PatternFill("solid", fgColor=COLORS[v])
+                c.font = Font(color=FONT_COLORS[v], bold=True)
+    for i, wdt in enumerate([5, 20, 8, 10, 9, 9, 12, 9, 11, 11, 10, 12, 9, 70], 1):
+        ws.column_dimensions[get_column_letter(i)].width = wdt
+    ws.freeze_panes = f"A{hr + 1}"
+
+    ws2 = wb.create_sheet("Ayar Karşılaştırma")
+    ws2.cell(1, 1, "Test öncesi ve sonrası R/W register değerleri (sadece farklı olanlar)").font = Font(bold=True, size=13)
+    ws2.cell(2, 1, "Karşılaştırılan register sayısı: " + ", ".join(f"cihaz {d}: {n}" for d, n in run["compared"].items()))
+    for i, (_, l) in enumerate(DIFF_COLS, 1):
+        c = ws2.cell(4, i, l)
+        c.font = Font(bold=True, color="FFFFFF")
+        c.fill = PatternFill("solid", fgColor="1F3864")
+        c.border = border
+    if not run["diffs"]:
+        ws2.cell(5, 1, "Fark yok — tüm ayarlar test öncesiyle aynı." if run["compared"] else "Karşılaştırma yapılmadı.")
+    for ri, d in enumerate(run["diffs"], 5):
+        for i, (k, _) in enumerate(DIFF_COLS, 1):
+            c = ws2.cell(ri, i, d.get(k, ""))
+            c.border = border
+            if k == "status" and d[k] in COLORS:
+                c.fill = PatternFill("solid", fgColor=COLORS[d[k]])
+                c.font = Font(color=FONT_COLORS[d[k]], bold=True)
+    for i, wdt in enumerate([8, 10, 32, 18, 18, 11, 60], 1):
+        ws2.column_dimensions[get_column_letter(i)].width = wdt
+
+    ws3 = wb.create_sheet("Olaylar")
+    ws3.append(["Zaman / Olay"])
+    ws3["A1"].font = Font(bold=True)
+    for ev in run["events"]:
+        ws3.append([ev])
+    ws3.column_dimensions["A"].width = 140
+    wb.save(path)
+
+
+def packet_report_html(run: dict, path: str, title: str = ""):
+    e = html.escape
+    sm = run["summary"]
+    t = title or "Modbus Büyük Data Paketi Testi Raporu"
+    o = io.StringIO()
+    o.write(f"<!doctype html><html lang='tr'><head><meta charset='utf-8'><title>{e(t)}</title><style>{CSS}</style></head><body><h1>{e(t)}</h1>")
+    o.write(f"<div class='meta'>Başlangıç: {e(run['started'])} &nbsp; Bitiş: {e(run['finished'])}</div>")
+    o.write("<div class='meta'>Hat ayarı: " + " &nbsp;·&nbsp; ".join(f"<b>{e(k)}:</b> {e(str(v))}" for k, v in _settings_text(run["start_settings"])) + "</div>")
+    if run.get("aborted"):
+        o.write(f"<div class='meta HATA'>⚠ {e(run['aborted'])}</div>")
+    o.write(f"<div class='sum'><span class='{e(sm.get('result', ''))}'>GENEL SONUÇ: {e(sm.get('result', ''))}</span>"
+            + "".join(f"<span class='{k}'>{k}: {sm.get(k, 0)}</span>" for k in (OK, WARN, FAIL))
+            + f"<span>{sm.get('packets', 0)} paket / {sm.get('bytes', 0)} bayt</span></div>")
+    o.write("<table style='width:auto;margin-bottom:10px'>" + "".join(
+        f"<tr><th style='text-align:left'>{e(k)}</th><td>{e(str(v))}</td></tr>" for k, v in _packet_option_lines(run)) + "</table>")
+    o.write("<table><thead><tr>" + "".join(f"<th>{e(l)}</th>" for _, l in PACKET_COLS) + "</tr></thead><tbody>")
+    for r in run["rows"]:
+        o.write("<tr>" + "".join(
+            f"<td class='{e(str(r.get(k, ''))) if k == 'status' else ''} {'c' if k != 'note' else ''}'>"
+            f"{e('Tümü' if k == 'device' and r.get(k) == 0 else str(r.get(k, '')))}</td>" for k, _ in PACKET_COLS) + "</tr>")
+    o.write("</tbody></table><h2>Ayar karşılaştırma</h2>")
+    if run["diffs"]:
+        o.write("<table><thead><tr>" + "".join(f"<th>{e(l)}</th>" for _, l in DIFF_COLS) + "</tr></thead><tbody>")
+        for d in run["diffs"]:
+            o.write("<tr>" + "".join(f"<td class='{e(str(d.get(k, ''))) if k == 'status' else ''}'>{e(str(d.get(k, '')))}</td>"
+                                     for k, _ in DIFF_COLS) + "</tr>")
+        o.write("</tbody></table>")
+    else:
+        o.write("<p>" + ("Fark yok — tüm ayarlar test öncesiyle aynı." if run["compared"] else "Karşılaştırma yapılmadı.") + "</p>")
+    o.write("<h2>Olaylar</h2><pre style='font-size:11px'>" + e("\n".join(run["events"])) + "</pre></body></html>")
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(o.getvalue())
+
+
+def packet_report_csv(run: dict, path: str):
+    with open(path, "w", encoding="utf-8-sig", newline="") as fh:
+        w = csv.writer(fh, delimiter=";")
+        w.writerow([l for _, l in PACKET_COLS])
+        for r in run["rows"]:
+            w.writerow([r.get(k, "") for k, _ in PACKET_COLS])
+
+
 def write_reports(kind: str, run: dict, outdir: str, base: str, regs: List[dict] = None, title: str = "") -> Dict[str, str]:
     os.makedirs(outdir, exist_ok=True)
     paths = {}
@@ -403,6 +544,10 @@ def write_reports(kind: str, run: dict, outdir: str, base: str, regs: List[dict]
         register_report_xlsx(run, regs, p + ".xlsx", title)
         register_report_html(run, regs, p + ".html", title)
         register_report_csv(run, regs, p + ".csv")
+    elif kind == "packet":
+        packet_report_xlsx(run, p + ".xlsx", title)
+        packet_report_html(run, p + ".html", title)
+        packet_report_csv(run, p + ".csv")
     else:
         scan_report_xlsx(run, p + ".xlsx", title)
         scan_report_html(run, p + ".html", title)
